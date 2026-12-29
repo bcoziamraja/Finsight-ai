@@ -40,7 +40,7 @@ import Documents from './pages/Documents'
 import Login from './pages/Login'
 import CompanyComparison from './pages/CompanyComparison'
 
-const API_URL = 'http://127.0.0.1:8000'
+const API_URL = 'https://finsight-ai-sys.onrender.com'
 
 type Doc = {
   id: number

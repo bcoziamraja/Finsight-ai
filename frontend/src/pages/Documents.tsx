@@ -14,7 +14,7 @@ function Documents() {
   const [message, setMessage] = useState('')
   const [loading, setLoading] = useState(false)
 
-  const API = 'http://127.0.0.1:8000'
+  const API = 'https://finsight-ai-sys.onrender.com'
 
   async function loadDocuments() {
     const token = localStorage.getItem('access_token')

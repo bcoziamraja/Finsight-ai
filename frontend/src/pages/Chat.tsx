@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react'
 import { Send, Bot, User, FileText, Loader2 } from 'lucide-react'
 
-const API_URL = 'http://127.0.0.1:8000'
+const API_URL = 'https://finsight-ai-sys.onrender.com'
 
 interface Document {
   id: number
