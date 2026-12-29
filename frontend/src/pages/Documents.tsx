@@ -1,21 +1,22 @@
 
 import { useEffect, useState } from 'react'
-import { RefreshCw, Trash2, FileText } from 'lucide-react'
+import { FileText, RefreshCw, Trash2 } from 'lucide-react'
+
+const API = 'https://finsight-ai-sys.onrender.com'
 
 interface Document {
   id: number
   filename: string
-  uploaded_at: string
+  uploaded_at?: string
 }
 
 function Documents() {
-  const [file, setFile] = useState<File | null>(null)
   const [documents, setDocuments] = useState<Document[]>([])
-  const [message, setMessage] = useState('')
+  const [file, setFile] = useState<File | null>(null)
   const [loading, setLoading] = useState(false)
+  const [message, setMessage] = useState('')
 
-  const API = 'https://finsight-ai-sys.onrender.com'
-
+  // Load uploaded documents
   async function loadDocuments() {
     const token = localStorage.getItem('access_token')
 
@@ -25,21 +26,25 @@ function Documents() {
     }
 
     try {
-      const response = await fetch(`${API}/api/documents`, {
+      const response = await fetch(`${API}/api/documents/`, {
         headers: {
           Authorization: `Bearer ${token}`,
         },
       })
 
       if (!response.ok) {
-        throw new Error(`Unable to load documents (${response.status})`)
+        throw new Error(`Failed to load documents (${response.status})`)
       }
 
       const data = await response.json()
-      setDocuments(Array.isArray(data) ? data : data.documents || [])
+
+      setDocuments(Array.isArray(data) ? data : data.documents ?? [])
     } catch (error) {
+      console.error('Load documents error:', error)
       setMessage(
-        error instanceof Error ? error.message : 'Unable to load documents'
+        error instanceof Error
+          ? error.message
+          : 'Failed to load documents'
       )
     }
   }
@@ -48,9 +53,15 @@ function Documents() {
     loadDocuments()
   }, [])
 
+  // Upload and index PDF
   async function handleUpload() {
     if (!file) {
-      setMessage('Please select a PDF file.')
+      setMessage('Please select a PDF first.')
+      return
+    }
+
+    if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
+      setMessage('Please select a valid PDF file.')
       return
     }
 
@@ -61,14 +72,21 @@ function Documents() {
       return
     }
 
-    const formData = new FormData()
-    formData.append('file', file)
+    setLoading(true)
+    setMessage('Uploading PDF...')
 
     try {
-      setLoading(true)
-      setMessage('Uploading PDF...')
-
       // STEP 1: Upload PDF
+      console.log('STEP 1: Starting PDF upload')
+      console.log('PDF name:', file.name)
+      console.log(
+        'PDF size in MB:',
+        (file.size / (1024 * 1024)).toFixed(2)
+      )
+
+      const formData = new FormData()
+      formData.append('file', file)
+
       const uploadResponse = await fetch(
         `${API}/api/documents/upload`,
         {
@@ -80,7 +98,11 @@ function Documents() {
         }
       )
 
+      console.log('Upload HTTP status:', uploadResponse.status)
+
       const uploadData = await uploadResponse.json()
+
+      console.log('STEP 1 RESPONSE:', uploadData)
 
       if (!uploadResponse.ok) {
         throw new Error(
@@ -93,13 +115,20 @@ function Documents() {
       const documentId = uploadData.document_id
 
       if (!documentId) {
-        throw new Error('Upload succeeded but document ID was not returned.')
+        throw new Error(
+          'Upload succeeded but document ID was not returned.'
+        )
       }
+
+      console.log('PDF uploaded successfully.')
+      console.log('Document ID:', documentId)
 
       setMessage('PDF uploaded. Preparing document indexing...')
 
-      // STEP 2: Index the uploaded PDF
-      // This endpoint and request format must match your backend.
+      // STEP 2: Index PDF
+      console.log('STEP 2: Starting PDF indexing')
+      console.log('Document ID:', documentId)
+
       const indexResponse = await fetch(
         `${API}/api/documents/${documentId}/index`,
         {
@@ -110,7 +139,11 @@ function Documents() {
         }
       )
 
+      console.log('Index HTTP status:', indexResponse.status)
+
       const indexData = await indexResponse.json()
+
+      console.log('STEP 2 RESPONSE:', indexData)
 
       if (!indexResponse.ok) {
         throw new Error(
@@ -120,6 +153,9 @@ function Documents() {
         )
       }
 
+      console.log('PDF indexing completed successfully.')
+      console.log('Total chunks:', indexData.total_chunks)
+
       setMessage(
         `PDF uploaded and indexed successfully! Total chunks: ${
           indexData.total_chunks ?? 'Completed'
@@ -127,9 +163,12 @@ function Documents() {
       )
 
       setFile(null)
+
       await loadDocuments()
 
     } catch (error) {
+      console.error('UPLOAD OR INDEXING ERROR:', error)
+
       setMessage(
         error instanceof Error
           ? error.message
@@ -140,6 +179,7 @@ function Documents() {
     }
   }
 
+  // Delete document
   async function handleDelete(id: number) {
     const confirmed = window.confirm(
       'Are you sure you want to delete this document?'
@@ -148,6 +188,11 @@ function Documents() {
     if (!confirmed) return
 
     const token = localStorage.getItem('access_token')
+
+    if (!token) {
+      setMessage('Please login again.')
+      return
+    }
 
     try {
       const response = await fetch(`${API}/api/documents/${id}`, {
@@ -162,11 +207,16 @@ function Documents() {
       }
 
       setMessage('Document deleted successfully!')
+
       await loadDocuments()
 
     } catch (error) {
+      console.error('Delete error:', error)
+
       setMessage(
-        error instanceof Error ? error.message : 'Delete failed'
+        error instanceof Error
+          ? error.message
+          : 'Delete failed'
       )
     }
   }
@@ -175,12 +225,16 @@ function Documents() {
     <div className="space-y-6 text-white">
 
       <div>
-        <h1 className="text-2xl font-bold">Financial Documents</h1>
+        <h1 className="text-2xl font-bold">
+          Financial Documents
+        </h1>
+
         <p className="mt-2 text-slate-400">
           Upload and manage your financial reports.
         </p>
       </div>
 
+      {/* Upload section */}
       <div className="rounded-xl border border-slate-800 bg-slate-900 p-6">
 
         <h2 className="mb-5 text-lg font-semibold">
@@ -219,6 +273,7 @@ function Documents() {
 
       </div>
 
+      {/* Uploaded documents */}
       <div className="rounded-xl border border-slate-800 bg-slate-900 p-6">
 
         <div className="mb-5 flex items-center justify-between">
