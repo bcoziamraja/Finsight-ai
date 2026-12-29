@@ -2,6 +2,7 @@
 import os
 import re
 import math
+import gc
 import numpy as np
 
 from dotenv import load_dotenv
@@ -104,9 +105,11 @@ def split_text_into_chunks(
         while start < len(page_text):
 
             end = start + chunk_size
+
             chunk = page_text[start:end].strip()
 
             if chunk:
+
                 chunks.append({
                     "page_number": page_number,
                     "text": chunk
@@ -121,30 +124,32 @@ def split_text_into_chunks(
 # 4. GENERATE LOCAL ONNX EMBEDDINGS
 # ==================================================
 
-def generate_embeddings(chunks):
+def generate_embeddings(chunks, batch_size=8):
 
     if not chunks:
         return []
 
     local_tokenizer, session = get_embedding_model()
 
-    texts = [chunk["text"] for chunk in chunks]
-
-    print(f"Generating ONNX embeddings for {len(texts)} chunks...")
-
     all_embeddings = []
-
-    batch_size = 32
 
     input_names = {
         item.name for item in session.get_inputs()
     }
 
-    for start in range(0, len(texts), batch_size):
+    print(
+        f"Generating embeddings for {len(chunks)} chunks..."
+    )
 
-        batch_texts = texts[start:start + batch_size]
+    for start in range(0, len(chunks), batch_size):
 
-        encoded = local_tokenizer.encode_batch(batch_texts)
+        batch = chunks[start:start + batch_size]
+
+        texts = [
+            chunk["text"] for chunk in batch
+        ]
+
+        encoded = local_tokenizer.encode_batch(texts)
 
         input_feed = {
             "input_ids": np.array(
@@ -158,6 +163,7 @@ def generate_embeddings(chunks):
         }
 
         if "token_type_ids" in input_names:
+
             input_feed["token_type_ids"] = np.array(
                 [item.type_ids for item in encoded],
                 dtype=np.int64
@@ -166,13 +172,14 @@ def generate_embeddings(chunks):
         output = session.run(None, input_feed)[0]
 
         # Mean pooling
-        attention_mask = input_feed["attention_mask"]
-
         if output.ndim == 3:
 
-            mask = attention_mask[:, :, np.newaxis]
+            mask = input_feed["attention_mask"][:, :, np.newaxis]
 
-            summed = np.sum(output * mask, axis=1)
+            summed = np.sum(
+                output * mask,
+                axis=1
+            )
 
             counts = np.maximum(
                 np.sum(mask, axis=1),
@@ -182,6 +189,7 @@ def generate_embeddings(chunks):
             embeddings = summed / counts
 
         else:
+
             embeddings = output
 
         # Normalize embeddings
@@ -199,7 +207,21 @@ def generate_embeddings(chunks):
             embeddings.astype(float).tolist()
         )
 
-    print(f"Generated {len(all_embeddings)} embeddings.")
+        print(
+            f"Processed {min(start + batch_size, len(chunks))}"
+            f" / {len(chunks)} chunks"
+        )
+
+        del encoded
+        del input_feed
+        del output
+        del embeddings
+
+        gc.collect()
+
+    print(
+        f"Generated {len(all_embeddings)} embeddings."
+    )
 
     return all_embeddings
 
@@ -226,13 +248,15 @@ def cosine_similarity(vector_a, vector_b):
     )
 
     magnitude_b = math.sqrt(
-        sum(b * b for b in vector_b)
+        sum(a * a for a in vector_b)
     )
 
     if magnitude_a == 0 or magnitude_b == 0:
         return 0.0
 
-    return dot_product / (magnitude_a * magnitude_b)
+    return dot_product / (
+        magnitude_a * magnitude_b
+    )
 
 
 # ==================================================
@@ -248,27 +272,51 @@ def store_chunks(
 ):
 
     if len(chunks) != len(embeddings):
-        raise ValueError("Chunks and embeddings count do not match")
+
+        raise ValueError(
+            "Chunks and embeddings count do not match"
+        )
 
     try:
 
-        # Remove old chunks only after embeddings were generated.
+        # Delete old chunks
         db.query(DocumentChunk).filter(
             DocumentChunk.document_id == document_id,
             DocumentChunk.user_id == user_id
-        ).delete(synchronize_session=False)
+        ).delete(
+            synchronize_session=False
+        )
 
-        for chunk, embedding in zip(chunks, embeddings):
+        # Insert chunks in smaller database batches
+        batch_size = 50
 
-            new_chunk = DocumentChunk(
-                document_id=document_id,
-                user_id=user_id,
-                page_number=chunk["page_number"],
-                chunk_text=chunk["text"],
-                embedding=embedding
+        for start in range(0, len(chunks), batch_size):
+
+            batch_chunks = chunks[start:start + batch_size]
+
+            batch_embeddings = embeddings[start:start + batch_size]
+
+            for chunk, embedding in zip(
+                batch_chunks,
+                batch_embeddings
+            ):
+
+                new_chunk = DocumentChunk(
+                    document_id=document_id,
+                    user_id=user_id,
+                    page_number=chunk["page_number"],
+                    chunk_text=chunk["text"],
+                    embedding=embedding
+                )
+
+                db.add(new_chunk)
+
+            db.flush()
+
+            print(
+                f"Stored {min(start + batch_size, len(chunks))}"
+                f" / {len(chunks)} chunks"
             )
-
-            db.add(new_chunk)
 
         db.commit()
 
@@ -282,6 +330,7 @@ def store_chunks(
         }
 
     except Exception:
+
         db.rollback()
         raise
 
@@ -394,7 +443,9 @@ Provide your answer:
         contents=prompt
     )
 
-    answer = response.text or "Unable to generate an AI answer."
+    answer = response.text or (
+        "Unable to generate an AI answer."
+    )
 
     return {
         "answer": answer,

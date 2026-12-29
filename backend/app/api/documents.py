@@ -703,3 +703,46 @@ def index_document(
             status_code=500,
             detail=f"Document indexing failed: {str(e)}"
         )
+
+@router.get("/{document_id}/debug-index")
+def debug_document_index(
+    document_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+
+    document = db.query(Document).filter(
+        Document.id == document_id,
+        Document.user_id == current_user.id
+    ).first()
+
+    if not document:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found"
+        )
+
+    chunks = db.query(DocumentChunk).filter(
+        DocumentChunk.document_id == document_id,
+        DocumentChunk.user_id == current_user.id
+    ).all()
+
+    return {
+        "document_id": document_id,
+        "filename": document.filename,
+        "total_chunks": len(chunks),
+        "chunks_with_text": sum(
+            1 for chunk in chunks if chunk.chunk_text
+        ),
+        "chunks_with_embeddings": sum(
+            1 for chunk in chunks if chunk.embedding
+        ),
+        "first_chunk_text": (
+            chunks[0].chunk_text[:500] if chunks else None
+        ),
+        "embedding_dimensions": (
+            len(chunks[0].embedding)
+            if chunks and chunks[0].embedding
+            else 0
+        )
+    }
