@@ -26,7 +26,6 @@ from app.services.financial_calculator import calculate_financial_ratios
 
 from app.services.rag_service import (
     split_text_into_chunks,
-    generate_embeddings,
     store_chunks
 )
 
@@ -537,7 +536,6 @@ def delete_document(
         # 3. Delete document record
         db.delete(document)
 
-        # Commit database changes
         db.commit()
 
         # 4. Delete PDF file safely
@@ -656,6 +654,7 @@ def index_document(
 
     try:
 
+        # Extract text from PDF
         with fitz.open(document.file_path) as pdf:
 
             full_text = ""
@@ -668,6 +667,7 @@ def index_document(
 
                 full_text += page.get_text()
 
+        # Split PDF text into chunks
         chunks = split_text_into_chunks(full_text)
 
         if not chunks:
@@ -677,20 +677,23 @@ def index_document(
                 detail="No text found in PDF"
             )
 
-        embeddings = generate_embeddings(chunks)
+        print(
+            f"Total chunks created: {len(chunks)}"
+        )
 
-        result = store_chunks(
-            chunks,
-            embeddings,
+        # Generate and store embeddings
+        # store_chunks generates embeddings internally
+        total_chunks = store_chunks(
+            db,
             document_id,
             current_user.id,
-            db
+            chunks
         )
 
         return {
             "document_id": document_id,
             "filename": document.filename,
-            "total_chunks": result["total_chunks"],
+            "total_chunks": total_chunks,
             "message": "Document indexed successfully"
         }
 
@@ -699,10 +702,21 @@ def index_document(
 
     except Exception as e:
 
+        db.rollback()
+
+        print(
+            f"Document indexing error: {str(e)}"
+        )
+
         raise HTTPException(
             status_code=500,
             detail=f"Document indexing failed: {str(e)}"
         )
+
+
+# ==================================================
+# 10. DEBUG DOCUMENT INDEX
+# ==================================================
 
 @router.get("/{document_id}/debug-index")
 def debug_document_index(
@@ -717,6 +731,7 @@ def debug_document_index(
     ).first()
 
     if not document:
+
         raise HTTPException(
             status_code=404,
             detail="Document not found"
@@ -731,15 +746,19 @@ def debug_document_index(
         "document_id": document_id,
         "filename": document.filename,
         "total_chunks": len(chunks),
+
         "chunks_with_text": sum(
             1 for chunk in chunks if chunk.chunk_text
         ),
+
         "chunks_with_embeddings": sum(
             1 for chunk in chunks if chunk.embedding
         ),
+
         "first_chunk_text": (
             chunks[0].chunk_text[:500] if chunks else None
         ),
+
         "embedding_dimensions": (
             len(chunks[0].embedding)
             if chunks and chunks[0].embedding
