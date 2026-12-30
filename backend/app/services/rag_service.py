@@ -3,6 +3,7 @@ import os
 import re
 import gc
 import time
+import heapq
 import numpy as np
 
 from dotenv import load_dotenv
@@ -24,13 +25,17 @@ load_dotenv()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 if not GEMINI_API_KEY:
-    raise ValueError("GEMINI_API_KEY is missing from .env file")
+    raise ValueError("GEMINI_API_KEY is missing from environment")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 MODEL_NAME = "Xenova/all-MiniLM-L6-v2"
-
 GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+# Memory-conscious batch settings
+EMBEDDING_BATCH_SIZE = 8
+DATABASE_BATCH_SIZE = 50
+SEARCH_BATCH_SIZE = 100
 
 
 # ==================================================
@@ -69,8 +74,15 @@ def get_embedding_model():
         pad_token="[PAD]"
     )
 
+    # Limit ONNX CPU threads to reduce resource usage.
+    session_options = ort.SessionOptions()
+    session_options.intra_op_num_threads = 1
+    session_options.inter_op_num_threads = 1
+    session_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+
     _embedding_session = ort.InferenceSession(
         model_path,
+        sess_options=session_options,
         providers=["CPUExecutionProvider"]
     )
 
@@ -101,13 +113,11 @@ def split_text_into_chunks(
 
     chunks = []
 
-    # Handle documents containing page markers
     if len(pages) >= 3:
 
         for i in range(1, len(pages), 2):
 
             page_number = int(pages[i])
-
             page_text = pages[i + 1].strip()
 
             start = 0
@@ -115,11 +125,9 @@ def split_text_into_chunks(
             while start < len(page_text):
 
                 end = start + chunk_size
-
                 chunk_text = page_text[start:end]
 
                 if chunk_text.strip():
-
                     chunks.append({
                         "page_number": page_number,
                         "content": chunk_text
@@ -132,17 +140,14 @@ def split_text_into_chunks(
 
     else:
 
-        # Handle plain text without page markers
         start = 0
 
         while start < len(text):
 
             end = start + chunk_size
-
             chunk_text = text[start:end]
 
             if chunk_text.strip():
-
                 chunks.append({
                     "page_number": 1,
                     "content": chunk_text
@@ -157,17 +162,16 @@ def split_text_into_chunks(
 
 
 # ==================================================
-# 4. GENERATE EMBEDDINGS
+# 4. GENERATE EMBEDDINGS IN SMALL BATCHES
 # ==================================================
 
-def generate_embeddings(chunks, batch_size=8):
+def generate_embeddings(chunks, batch_size=EMBEDDING_BATCH_SIZE):
 
     if not chunks:
         return []
 
     session, tokenizer = get_embedding_model()
 
-    # Convert all inputs into plain strings
     clean_chunks = []
 
     for chunk in chunks:
@@ -183,21 +187,22 @@ def generate_embeddings(chunks, batch_size=8):
 
     all_embeddings = []
 
+    model_inputs = {
+        item.name for item in session.get_inputs()
+    }
+
     for start in range(0, len(clean_chunks), batch_size):
 
         batch = clean_chunks[start:start + batch_size]
 
-        # Ensure tokenizer receives a list of strings
-        batch = [str(text) for text in batch]
-
         encodings = tokenizer.encode_batch(batch)
 
-        input_ids = np.array(
+        input_ids = np.asarray(
             [e.ids for e in encodings],
             dtype=np.int64
         )
 
-        attention_mask = np.array(
+        attention_mask = np.asarray(
             [e.attention_mask for e in encodings],
             dtype=np.int64
         )
@@ -207,10 +212,6 @@ def generate_embeddings(chunks, batch_size=8):
             "attention_mask": attention_mask
         }
 
-        model_inputs = {
-            item.name for item in session.get_inputs()
-        }
-
         if "token_type_ids" in model_inputs:
 
             inputs["token_type_ids"] = np.zeros_like(
@@ -218,14 +219,11 @@ def generate_embeddings(chunks, batch_size=8):
                 dtype=np.int64
             )
 
-        outputs = session.run(
-            None,
-            inputs
-        )
+        outputs = session.run(None, inputs)
 
         token_embeddings = outputs[0]
 
-        mask = attention_mask[:, :, None]
+        mask = attention_mask[:, :, None].astype(np.float32)
 
         summed = np.sum(
             token_embeddings * mask,
@@ -250,14 +248,22 @@ def generate_embeddings(chunks, batch_size=8):
             1e-12
         )
 
-        all_embeddings.extend(
-            embeddings.tolist()
-        )
+        all_embeddings.extend(embeddings.tolist())
 
+        # Release temporary batch memory.
+        del encodings
+        del input_ids
+        del attention_mask
         del inputs
         del outputs
+        del token_embeddings
+        del mask
+        del summed
+        del counts
+        del embeddings
+        del norms
 
-        gc.collect()
+    del clean_chunks
 
     return all_embeddings
 
@@ -268,15 +274,8 @@ def generate_embeddings(chunks, batch_size=8):
 
 def cosine_similarity(vec1, vec2):
 
-    vec1 = np.array(
-        vec1,
-        dtype=np.float32
-    )
-
-    vec2 = np.array(
-        vec2,
-        dtype=np.float32
-    )
+    vec1 = np.asarray(vec1, dtype=np.float32)
+    vec2 = np.asarray(vec2, dtype=np.float32)
 
     denominator = (
         np.linalg.norm(vec1) *
@@ -292,7 +291,7 @@ def cosine_similarity(vec1, vec2):
 
 
 # ==================================================
-# 6. STORE DOCUMENT CHUNKS
+# 6. STORE CHUNKS IN SMALL BATCHES
 # ==================================================
 
 def store_chunks(
@@ -305,7 +304,6 @@ def store_chunks(
     if not chunks:
         return 0
 
-    # Validate chunk content before embedding
     clean_chunks = []
 
     for chunk in chunks:
@@ -328,63 +326,88 @@ def store_chunks(
     if not clean_chunks:
         return 0
 
-    print(
-        f"Generating embeddings for {len(clean_chunks)} chunks..."
-    )
+    total_chunks = len(clean_chunks)
 
-    embeddings = generate_embeddings(
-        [chunk["content"] for chunk in clean_chunks]
-    )
-
-    if len(embeddings) != len(clean_chunks):
-        raise ValueError(
-            "Embedding count does not match chunk count"
-        )
-
-    db.query(DocumentChunk).filter(
-        DocumentChunk.document_id == document_id,
-        DocumentChunk.user_id == user_id
-    ).delete(
-        synchronize_session=False
-    )
+    print(f"Starting indexing for {total_chunks} chunks...")
 
     total_saved = 0
 
     try:
 
-        for start in range(0, len(clean_chunks), 50):
+        # Delete previous index inside the same transaction.
+        # If indexing fails, rollback restores the previous index.
+        db.query(DocumentChunk).filter(
+            DocumentChunk.document_id == document_id,
+            DocumentChunk.user_id == user_id
+        ).delete(
+            synchronize_session=False
+        )
 
-            batch_chunks = clean_chunks[start:start + 50]
+        for start in range(0, total_chunks, DATABASE_BATCH_SIZE):
 
-            batch_embeddings = embeddings[start:start + 50]
+            batch_chunks = clean_chunks[
+                start:start + DATABASE_BATCH_SIZE
+            ]
+
+            batch_embeddings = []
+
+            # Generate embeddings in smaller groups.
+            for embedding_start in range(
+                0,
+                len(batch_chunks),
+                EMBEDDING_BATCH_SIZE
+            ):
+
+                embedding_batch = batch_chunks[
+                    embedding_start:
+                    embedding_start + EMBEDDING_BATCH_SIZE
+                ]
+
+                embeddings = generate_embeddings(
+                    [item["content"] for item in embedding_batch],
+                    batch_size=EMBEDDING_BATCH_SIZE
+                )
+
+                batch_embeddings.extend(embeddings)
+
+                del embeddings
+
+            if len(batch_embeddings) != len(batch_chunks):
+                raise ValueError(
+                    "Embedding count does not match chunk count"
+                )
 
             for chunk, embedding in zip(
                 batch_chunks,
                 batch_embeddings
             ):
 
-                db_chunk = DocumentChunk(
+                db.add(DocumentChunk(
                     document_id=document_id,
                     user_id=user_id,
                     page_number=chunk["page_number"],
                     chunk_text=chunk["content"],
                     embedding=embedding
-                )
-
-                db.add(db_chunk)
-
-                total_saved += 1
+                ))
 
             db.flush()
 
+            total_saved += len(batch_chunks)
+
             print(
-                f"Stored {total_saved}/{len(clean_chunks)} chunks"
+                f"Indexed {total_saved}/{total_chunks} chunks"
             )
+
+            # Release each completed batch.
+            del batch_embeddings
+            del batch_chunks
+
+            gc.collect()
 
         db.commit()
 
         print(
-            f"Successfully stored {total_saved} chunks"
+            f"Successfully indexed {total_saved} chunks"
         )
 
         return total_saved
@@ -392,12 +415,16 @@ def store_chunks(
     except Exception:
 
         db.rollback()
-
         raise
+
+    finally:
+
+        del clean_chunks
+        gc.collect()
 
 
 # ==================================================
-# 7. SEMANTIC SEARCH
+# 7. SEMANTIC SEARCH WITHOUT LOADING ALL CHUNKS
 # ==================================================
 
 def search_similar_chunks(
@@ -408,40 +435,84 @@ def search_similar_chunks(
     top_k=5
 ):
 
-    query_embedding = generate_embeddings(
-        [str(question)]
-    )[0]
+    if top_k <= 0:
+        return []
 
-    chunks = db.query(DocumentChunk).filter(
-        DocumentChunk.document_id == document_id,
-        DocumentChunk.user_id == user_id
-    ).all()
+    query_embeddings = generate_embeddings([str(question)])
 
-    results = []
+    if not query_embeddings:
+        return []
 
-    for chunk in chunks:
+    query_embedding = np.asarray(
+        query_embeddings[0],
+        dtype=np.float32
+    )
 
-        similarity = cosine_similarity(
-            query_embedding,
-            chunk.embedding
-        )
+    del query_embeddings
 
-        results.append({
+    # Keep only the best top_k results.
+    best_results = []
 
-            "content": chunk.chunk_text,
+    offset = 0
 
-            "page_number": chunk.page_number,
+    while True:
 
-            "similarity_score": similarity
+        chunks = db.query(DocumentChunk).filter(
+            DocumentChunk.document_id == document_id,
+            DocumentChunk.user_id == user_id
+        ).order_by(
+            DocumentChunk.id
+        ).offset(offset).limit(
+            SEARCH_BATCH_SIZE
+        ).all()
 
-        })
+        if not chunks:
+            break
+
+        for chunk in chunks:
+
+            if not chunk.embedding:
+                continue
+
+            similarity = cosine_similarity(
+                query_embedding,
+                chunk.embedding
+            )
+
+            result = {
+                "content": chunk.chunk_text,
+                "page_number": chunk.page_number,
+                "similarity_score": similarity
+            }
+
+            item = (similarity, result)
+
+            if len(best_results) < top_k:
+
+                heapq.heappush(best_results, item)
+
+            elif similarity > best_results[0][0]:
+
+                heapq.heapreplace(best_results, item)
+
+        offset += len(chunks)
+
+        del chunks
+
+    results = [
+        item[1]
+        for item in best_results
+    ]
 
     results.sort(
         key=lambda x: x["similarity_score"],
         reverse=True
     )
 
-    return results[:top_k]
+    del query_embedding
+    gc.collect()
+
+    return results
 
 
 # ==================================================
@@ -463,14 +534,16 @@ def generate_rag_answer(
             "sources": []
         }
 
-    context = ""
+    context_parts = []
 
     for result in search_results:
 
-        context += (
+        context_parts.append(
             f"\nPage {result['page_number']}:\n"
             f"{result['content']}\n"
         )
+
+    context = "".join(context_parts)
 
     prompt = f"""
 You are FinSight AI, an expert financial report
@@ -489,7 +562,7 @@ Instructions:
 6. Include relevant page numbers.
 7. Use professional financial language.
 8. Use headings and bullet points where useful.
-9. Explain the financial implications when supported
+9. Explain financial implications when supported
    by the report.
 
 FINANCIAL REPORT CONTEXT:
@@ -505,10 +578,8 @@ financial analysis.
 """
 
     answer = None
-
     last_error = None
 
-    # Retry Gemini for temporary errors
     for attempt in range(3):
 
         try:
@@ -532,12 +603,10 @@ financial analysis.
         except Exception as e:
 
             last_error = e
-
             error_message = str(e)
 
             print(f"Gemini error: {error_message}")
 
-            # Permanent errors should not be retried
             if any(code in error_message for code in [
                 "400",
                 "403",
@@ -545,7 +614,6 @@ financial analysis.
             ]):
                 break
 
-            # Retry temporary errors
             if attempt < 2:
 
                 wait_time = 2 ** (attempt + 1)
@@ -556,18 +624,15 @@ financial analysis.
 
                 time.sleep(wait_time)
 
-    # Gemini failure response
     if not answer:
 
         print(f"Gemini failed: {last_error}")
 
         return {
-
             "answer": (
                 "AI financial insights are temporarily "
                 "unavailable. Please try again later."
             ),
-
             "sources": [
                 {
                     "page_number": result["page_number"],
@@ -575,14 +640,10 @@ financial analysis.
                 }
                 for result in search_results
             ]
-
         }
 
-    # Successful Gemini response
     return {
-
         "answer": answer,
-
         "sources": [
             {
                 "page_number": result["page_number"],
@@ -590,5 +651,4 @@ financial analysis.
             }
             for result in search_results
         ]
-
     }

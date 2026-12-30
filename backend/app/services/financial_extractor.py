@@ -1,5 +1,6 @@
 
 import re
+import gc
 
 
 # -----------------------------------------
@@ -7,14 +8,17 @@ import re
 # -----------------------------------------
 
 def clean_number(value):
+
     if value is None:
         return None
 
-    value = value.strip()
+    value = str(value).strip()
+
     value = value.replace(",", "").replace(" ", "")
     value = value.replace("₹", "").replace("$", "")
 
     negative = value.startswith("(") and value.endswith(")")
+
     value = value.replace("(", "").replace(")", "")
 
     match = re.search(r"-?\d+(?:\.\d+)?", value)
@@ -23,13 +27,11 @@ def clean_number(value):
         return None
 
     try:
+
         number = float(match.group())
 
         if negative:
             number = -abs(number)
-
-        if abs(number) < 1000:
-            return None
 
         return number
 
@@ -42,12 +44,15 @@ def clean_number(value):
 # -----------------------------------------
 
 def find_statement_pages(pdf):
+
     balance_pages = []
     profit_pages = []
 
-    for index, page in enumerate(pdf):
+    for index in range(len(pdf)):
+
+        page = pdf.load_page(index)
+
         text = page.get_text("text").lower()
-        text = re.sub(r"\s+", " ", text)
 
         if "balance sheet" in text:
             balance_pages.append(index)
@@ -58,6 +63,9 @@ def find_statement_pages(pdf):
         ):
             profit_pages.append(index)
 
+        del text
+        del page
+
     return balance_pages, profit_pages
 
 
@@ -66,9 +74,18 @@ def find_statement_pages(pdf):
 # -----------------------------------------
 
 def extract_metric_from_pages(pdf, page_indexes, labels):
+
+    normalized_labels = {
+        label.lower() for label in labels
+    }
+
     for page_index in page_indexes:
 
-        lines = pdf[page_index].get_text("text").splitlines()
+        page = pdf.load_page(page_index)
+
+        lines = page.get_text("text").splitlines()
+
+        del page
 
         for i, line in enumerate(lines):
 
@@ -78,7 +95,7 @@ def extract_metric_from_pages(pdf, page_indexes, labels):
                 line.strip().lower()
             )
 
-            if any(current == label.lower() for label in labels):
+            if current in normalized_labels:
 
                 values = []
 
@@ -90,7 +107,13 @@ def extract_metric_from_pages(pdf, page_indexes, labels):
                         values.append(number)
 
                     if len(values) == 2:
-                        return values
+                        break
+
+                if values:
+                    del lines
+                    return values
+
+        del lines
 
     return []
 
@@ -103,10 +126,13 @@ def extract_financial_metrics(text):
 
     metrics = {}
 
+    if not text:
+        return metrics
+
     patterns = {
+
         "revenue": [
             r"Revenue\s+from\s+operations\s+([\d,]+)",
-            r"Revenue\s+from\s+operations\s+([\d,]+)\s+([\d,]+)",
             r"Total\s+revenue\s+([\d,]+)"
         ],
 
@@ -149,14 +175,15 @@ def extract_financial_metrics(text):
                 value = clean_number(match.group(1))
 
                 if value is not None:
+
                     metrics[metric_name] = value
                     break
 
-    # Calculate total liabilities
     if (
         "current_liabilities" in metrics
         and "non_current_liabilities" in metrics
     ):
+
         metrics["total_liabilities"] = (
             metrics["current_liabilities"]
             + metrics["non_current_liabilities"]
@@ -179,6 +206,9 @@ def extract_company_metadata(text):
         "reporting_basis": None
     }
 
+    if not text:
+        return metadata
+
     year_match = re.search(
         r"\b(20\d{2})\s*[-–/]\s*(?:20)?(\d{2})\b",
         text
@@ -200,18 +230,23 @@ def extract_company_metadata(text):
     lower = text.lower()
 
     if "crore" in lower or "crores" in lower:
+
         metadata["unit"] = "INR crore"
 
     elif "usd million" in lower or "$ million" in lower:
+
         metadata["unit"] = "USD million"
 
     elif "million" in lower:
+
         metadata["unit"] = "million"
 
     if "consolidated" in lower:
+
         metadata["reporting_basis"] = "consolidated"
 
     elif "standalone" in lower:
+
         metadata["reporting_basis"] = "standalone"
 
     return metadata
@@ -231,31 +266,37 @@ def extract_from_pdf(pdf):
     metrics = {}
 
     definitions = [
+
         (
             "revenue",
             profit_pages,
             ["Revenue from operations", "Revenue", "Revenues"]
         ),
+
         (
             "net_profit",
             profit_pages,
             ["Profit for the year", "Profit for the period"]
         ),
+
         (
             "total_assets",
             balance_pages,
             ["Total assets"]
         ),
+
         (
             "total_equity",
             balance_pages,
             ["Total equity"]
         ),
+
         (
             "current_liabilities",
             balance_pages,
             ["Total current liabilities"]
         ),
+
         (
             "non_current_liabilities",
             balance_pages,
@@ -278,15 +319,19 @@ def extract_from_pdf(pdf):
             metrics[metric_name] = values[0]
 
             if metric_name == "revenue" and len(values) > 1:
+
                 metrics["previous_revenue"] = values[1]
 
     if (
         "current_liabilities" in metrics
         and "non_current_liabilities" in metrics
     ):
+
         metrics["total_liabilities"] = (
             metrics["current_liabilities"]
             + metrics["non_current_liabilities"]
         )
+
+    gc.collect()
 
     return metrics
