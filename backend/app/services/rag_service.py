@@ -1,8 +1,8 @@
 
 import os
 import re
-import math
 import gc
+import time
 import numpy as np
 
 from dotenv import load_dotenv
@@ -24,59 +24,63 @@ load_dotenv()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 if not GEMINI_API_KEY:
-    raise ValueError("GEMINI_API_KEY is missing from .env")
+    raise ValueError("GEMINI_API_KEY is missing from .env file")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 MODEL_NAME = "Xenova/all-MiniLM-L6-v2"
 
-tokenizer = None
-embedding_session = None
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 
 # ==================================================
-# 2. LOAD ONNX MODEL
+# 2. LOAD ONNX EMBEDDING MODEL
 # ==================================================
+
+_embedding_session = None
+_tokenizer = None
+
 
 def get_embedding_model():
 
-    global tokenizer, embedding_session
+    global _embedding_session, _tokenizer
 
-    if tokenizer is None or embedding_session is None:
+    if _embedding_session is not None:
+        return _embedding_session, _tokenizer
 
-        print("Loading local ONNX embedding model...")
+    print("Loading ONNX embedding model...")
 
-        tokenizer_path = hf_hub_download(
-            repo_id=MODEL_NAME,
-            filename="tokenizer.json"
-        )
+    tokenizer_path = hf_hub_download(
+        repo_id=MODEL_NAME,
+        filename="tokenizer.json"
+    )
 
-        model_path = hf_hub_download(
-            repo_id=MODEL_NAME,
-            filename="onnx/model.onnx"
-        )
+    model_path = hf_hub_download(
+        repo_id=MODEL_NAME,
+        filename="onnx/model.onnx"
+    )
 
-        tokenizer = Tokenizer.from_file(tokenizer_path)
+    _tokenizer = Tokenizer.from_file(tokenizer_path)
 
-        tokenizer.enable_truncation(max_length=256)
+    _tokenizer.enable_truncation(max_length=256)
 
-        tokenizer.enable_padding(
-            pad_id=tokenizer.token_to_id("[PAD]") or 0,
-            pad_token="[PAD]"
-        )
+    _tokenizer.enable_padding(
+        pad_id=0,
+        pad_token="[PAD]"
+    )
 
-        embedding_session = ort.InferenceSession(
-            model_path,
-            providers=["CPUExecutionProvider"]
-        )
+    _embedding_session = ort.InferenceSession(
+        model_path,
+        providers=["CPUExecutionProvider"]
+    )
 
-        print("ONNX embedding model loaded successfully.")
+    print("ONNX embedding model loaded successfully")
 
-    return tokenizer, embedding_session
+    return _embedding_session, _tokenizer
 
 
 # ==================================================
-# 3. SPLIT PDF TEXT INTO CHUNKS
+# 3. SPLIT DOCUMENT INTO CHUNKS
 # ==================================================
 
 def split_text_into_chunks(
@@ -85,143 +89,159 @@ def split_text_into_chunks(
     overlap=200
 ):
 
+    if not text:
+        return []
+
+    pages = re.split(
+        r"--- Page (\d+) ---",
+        text
+    )
+
     chunks = []
 
-    if not text:
-        return chunks
+    # Handle documents containing page markers
+    if len(pages) >= 3:
 
-    pages = re.split(r"--- Page (\d+) ---", text)
+        for i in range(1, len(pages), 2):
 
-    for i in range(1, len(pages), 2):
+            page_number = int(pages[i])
 
-        page_number = int(pages[i])
-        page_text = pages[i + 1].strip()
+            page_text = pages[i + 1].strip()
 
-        if not page_text:
-            continue
+            start = 0
 
+            while start < len(page_text):
+
+                end = start + chunk_size
+
+                chunk_text = page_text[start:end]
+
+                if chunk_text.strip():
+
+                    chunks.append({
+                        "page_number": page_number,
+                        "content": chunk_text
+                    })
+
+                if end >= len(page_text):
+                    break
+
+                start = end - overlap
+
+    else:
+
+        # Handle plain text without page markers
         start = 0
 
-        while start < len(page_text):
+        while start < len(text):
 
             end = start + chunk_size
 
-            chunk = page_text[start:end].strip()
+            chunk_text = text[start:end]
 
-            if chunk:
+            if chunk_text.strip():
 
                 chunks.append({
-                    "page_number": page_number,
-                    "text": chunk
+                    "page_number": 1,
+                    "content": chunk_text
                 })
 
-            start += chunk_size - overlap
+            if end >= len(text):
+                break
+
+            start = end - overlap
 
     return chunks
 
 
 # ==================================================
-# 4. GENERATE LOCAL ONNX EMBEDDINGS
+# 4. GENERATE EMBEDDINGS
 # ==================================================
 
-def generate_embeddings(chunks, batch_size=8):
+def generate_embeddings(
+    chunks,
+    batch_size=8
+):
 
     if not chunks:
         return []
 
-    local_tokenizer, session = get_embedding_model()
+    session, tokenizer = get_embedding_model()
 
     all_embeddings = []
-
-    input_names = {
-        item.name for item in session.get_inputs()
-    }
-
-    print(
-        f"Generating embeddings for {len(chunks)} chunks..."
-    )
 
     for start in range(0, len(chunks), batch_size):
 
         batch = chunks[start:start + batch_size]
 
-        texts = [
-            chunk["text"] for chunk in batch
-        ]
+        encodings = tokenizer.encode_batch(batch)
 
-        encoded = local_tokenizer.encode_batch(texts)
+        input_ids = np.array(
+            [e.ids for e in encodings],
+            dtype=np.int64
+        )
 
-        input_feed = {
-            "input_ids": np.array(
-                [item.ids for item in encoded],
-                dtype=np.int64
-            ),
-            "attention_mask": np.array(
-                [item.attention_mask for item in encoded],
-                dtype=np.int64
-            )
+        attention_mask = np.array(
+            [e.attention_mask for e in encodings],
+            dtype=np.int64
+        )
+
+        inputs = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask
         }
 
-        if "token_type_ids" in input_names:
+        model_inputs = {
+            item.name for item in session.get_inputs()
+        }
 
-            input_feed["token_type_ids"] = np.array(
-                [item.type_ids for item in encoded],
+        if "token_type_ids" in model_inputs:
+
+            inputs["token_type_ids"] = np.zeros_like(
+                input_ids,
                 dtype=np.int64
             )
 
-        output = session.run(None, input_feed)[0]
+        outputs = session.run(
+            None,
+            inputs
+        )
 
-        # Mean pooling
-        if output.ndim == 3:
+        token_embeddings = outputs[0]
 
-            mask = input_feed["attention_mask"][:, :, np.newaxis]
+        mask = attention_mask[:, :, None]
 
-            summed = np.sum(
-                output * mask,
-                axis=1
-            )
+        summed = np.sum(
+            token_embeddings * mask,
+            axis=1
+        )
 
-            counts = np.maximum(
-                np.sum(mask, axis=1),
-                1e-9
-            )
+        counts = np.maximum(
+            mask.sum(axis=1),
+            1e-9
+        )
 
-            embeddings = summed / counts
+        embeddings = summed / counts
 
-        else:
-
-            embeddings = output
-
-        # Normalize embeddings
         norms = np.linalg.norm(
             embeddings,
             axis=1,
             keepdims=True
         )
 
-        norms = np.maximum(norms, 1e-12)
-
-        embeddings = embeddings / norms
+        embeddings = embeddings / np.maximum(
+            norms,
+            1e-12
+        )
 
         all_embeddings.extend(
-            embeddings.astype(float).tolist()
+            embeddings.tolist()
         )
 
-        print(
-            f"Processed {min(start + batch_size, len(chunks))}"
-            f" / {len(chunks)} chunks"
-        )
-
-        del encoded
-        del input_feed
-        del output
-        del embeddings
+        del inputs
+        del outputs
 
         gc.collect()
-
-    print(
-        f"Generated {len(all_embeddings)} embeddings."
-    )
 
     return all_embeddings
 
@@ -230,158 +250,140 @@ def generate_embeddings(chunks, batch_size=8):
 # 5. COSINE SIMILARITY
 # ==================================================
 
-def cosine_similarity(vector_a, vector_b):
+def cosine_similarity(vec1, vec2):
 
-    if len(vector_a) != len(vector_b):
-
-        raise ValueError(
-            "Embedding dimensions do not match. "
-            "Please re-index this document."
-        )
-
-    dot_product = sum(
-        a * b for a, b in zip(vector_a, vector_b)
+    vec1 = np.array(
+        vec1,
+        dtype=np.float32
     )
 
-    magnitude_a = math.sqrt(
-        sum(a * a for a in vector_a)
+    vec2 = np.array(
+        vec2,
+        dtype=np.float32
     )
 
-    magnitude_b = math.sqrt(
-        sum(a * a for a in vector_b)
+    denominator = (
+        np.linalg.norm(vec1) *
+        np.linalg.norm(vec2)
     )
 
-    if magnitude_a == 0 or magnitude_b == 0:
+    if denominator == 0:
         return 0.0
 
-    return dot_product / (
-        magnitude_a * magnitude_b
+    return float(
+        np.dot(vec1, vec2) / denominator
     )
 
 
 # ==================================================
-# 6. STORE CHUNKS IN POSTGRESQL
+# 6. STORE DOCUMENT CHUNKS
 # ==================================================
 
 def store_chunks(
-    chunks,
-    embeddings,
-    document_id,
-    user_id,
-    db: Session
+    db: Session,
+    document_id: int,
+    user_id: int,
+    chunks
 ):
 
-    if len(chunks) != len(embeddings):
+    if not chunks:
+        return 0
 
-        raise ValueError(
-            "Chunks and embeddings count do not match"
-        )
+    embeddings = generate_embeddings(
+        [chunk["content"] for chunk in chunks]
+    )
+
+    db.query(DocumentChunk).filter(
+        DocumentChunk.document_id == document_id,
+        DocumentChunk.user_id == user_id
+    ).delete(
+        synchronize_session=False
+    )
+
+    total_saved = 0
 
     try:
 
-        # Delete old chunks
-        db.query(DocumentChunk).filter(
-            DocumentChunk.document_id == document_id,
-            DocumentChunk.user_id == user_id
-        ).delete(
-            synchronize_session=False
-        )
+        for start in range(0, len(chunks), 50):
 
-        # Insert chunks in smaller database batches
-        batch_size = 50
+            batch_chunks = chunks[start:start + 50]
 
-        for start in range(0, len(chunks), batch_size):
-
-            batch_chunks = chunks[start:start + batch_size]
-
-            batch_embeddings = embeddings[start:start + batch_size]
+            batch_embeddings = embeddings[start:start + 50]
 
             for chunk, embedding in zip(
                 batch_chunks,
                 batch_embeddings
             ):
 
-                new_chunk = DocumentChunk(
+                db_chunk = DocumentChunk(
                     document_id=document_id,
                     user_id=user_id,
                     page_number=chunk["page_number"],
-                    chunk_text=chunk["text"],
+                    chunk_text=chunk["content"],
                     embedding=embedding
                 )
 
-                db.add(new_chunk)
+                db.add(db_chunk)
+
+                total_saved += 1
 
             db.flush()
 
-            print(
-                f"Stored {min(start + batch_size, len(chunks))}"
-                f" / {len(chunks)} chunks"
-            )
-
         db.commit()
 
-        return {
-            "message": "Chunks stored successfully",
-            "total_chunks": len(chunks),
-            "embedding_model": MODEL_NAME,
-            "embedding_dimensions": (
-                len(embeddings[0]) if embeddings else 0
-            )
-        }
+        print(f"Successfully stored {total_saved} chunks")
+
+        return total_saved
 
     except Exception:
 
         db.rollback()
+
         raise
 
 
 # ==================================================
-# 7. SEARCH SIMILAR CHUNKS
+# 7. SEMANTIC SEARCH
 # ==================================================
 
 def search_similar_chunks(
-    question,
-    document_id,
-    user_id,
     db: Session,
+    document_id: int,
+    user_id: int,
+    question: str,
     top_k=5
 ):
 
-    if not question or not question.strip():
-        return []
+    query_embedding = generate_embeddings(
+        [question]
+    )[0]
 
-    question_embeddings = generate_embeddings([
-        {"text": question.strip()}
-    ])
-
-    question_embedding = question_embeddings[0]
-
-    stored_chunks = db.query(DocumentChunk).filter(
+    chunks = db.query(DocumentChunk).filter(
         DocumentChunk.document_id == document_id,
         DocumentChunk.user_id == user_id
     ).all()
 
     results = []
 
-    for chunk in stored_chunks:
+    for chunk in chunks:
 
-        if chunk.embedding is None:
-            continue
-
-        score = cosine_similarity(
-            question_embedding,
+        similarity = cosine_similarity(
+            query_embedding,
             chunk.embedding
         )
 
         results.append({
-            "chunk_id": chunk.id,
+
+            "content": chunk.chunk_text,
+
             "page_number": chunk.page_number,
-            "text": chunk.chunk_text,
-            "similarity_score": round(score, 4)
+
+            "similarity_score": similarity
+
         })
 
     results.sort(
-        key=lambda item: item["similarity_score"],
+        key=lambda x: x["similarity_score"],
         reverse=True
     )
 
@@ -389,18 +391,20 @@ def search_similar_chunks(
 
 
 # ==================================================
-# 8. GENERATE RAG ANSWER USING GEMINI
+# 8. GENERATE FINANCIAL INSIGHTS USING GEMINI
 # ==================================================
 
-def generate_rag_answer(question, search_results):
+def generate_rag_answer(
+    question: str,
+    search_results
+):
 
     if not search_results:
 
         return {
             "answer": (
-                "No relevant information found in the uploaded "
-                "document. Please check whether the document "
-                "has been indexed."
+                "No relevant information was found "
+                "in this financial report."
             ),
             "sources": []
         }
@@ -411,44 +415,120 @@ def generate_rag_answer(question, search_results):
 
         context += (
             f"\nPage {result['page_number']}:\n"
-            f"{result['text']}\n"
+            f"{result['content']}\n"
         )
 
     prompt = f"""
-You are FinSight AI, a financial report analysis assistant.
+You are FinSight AI, an expert financial report
+analysis assistant.
 
-Answer using ONLY the provided document context.
+Answer the user's question using ONLY the
+financial report context provided below.
 
-Rules:
-1. Do not invent financial figures.
-2. Preserve currency and reporting periods.
-3. Do not mix INR and USD.
-4. If information is unavailable, clearly say so.
-5. Mention source page numbers.
-6. Give a clear and simple explanation.
-7. Distinguish current and previous financial years.
-8. Explain conflicting figures rather than guessing.
+Instructions:
 
-Document Context:
+1. Give accurate and clear answers.
+2. Do not invent financial numbers.
+3. Mention currency and units when available.
+4. Explain financial ratios in simple language.
+5. If information is missing, clearly say so.
+6. Include relevant page numbers.
+7. Use professional financial language.
+8. Use headings and bullet points where useful.
+9. Explain the financial implications when supported
+   by the report.
+
+FINANCIAL REPORT CONTEXT:
+
 {context}
 
-User Question:
+USER QUESTION:
+
 {question}
 
-Provide your answer:
+Provide a detailed and easy-to-understand
+financial analysis.
 """
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt
-    )
+    answer = None
 
-    answer = response.text or (
-        "Unable to generate an AI answer."
-    )
+    last_error = None
 
+    # Retry Gemini for temporary errors
+    for attempt in range(3):
+
+        try:
+
+            print(
+                f"Generating Gemini answer: attempt {attempt + 1}"
+            )
+
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt
+            )
+
+            answer = response.text
+
+            if answer and answer.strip():
+                break
+
+            last_error = "Gemini returned an empty response"
+
+        except Exception as e:
+
+            last_error = e
+
+            error_message = str(e)
+
+            print(f"Gemini error: {error_message}")
+
+            # Permanent errors should not be retried
+            if any(code in error_message for code in [
+                "400",
+                "403",
+                "404"
+            ]):
+                break
+
+            # Retry temporary errors
+            if attempt < 2:
+
+                wait_time = 2 ** (attempt + 1)
+
+                print(
+                    f"Retrying after {wait_time} seconds..."
+                )
+
+                time.sleep(wait_time)
+
+    # Gemini failure response
+    if not answer:
+
+        print(f"Gemini failed: {last_error}")
+
+        return {
+
+            "answer": (
+                "AI financial insights are temporarily "
+                "unavailable. Please try again later."
+            ),
+
+            "sources": [
+                {
+                    "page_number": result["page_number"],
+                    "similarity_score": result["similarity_score"]
+                }
+                for result in search_results
+            ]
+
+        }
+
+    # Successful Gemini response
     return {
+
         "answer": answer,
+
         "sources": [
             {
                 "page_number": result["page_number"],
@@ -456,4 +536,5 @@ Provide your answer:
             }
             for result in search_results
         ]
+
     }
