@@ -92,6 +92,8 @@ def split_text_into_chunks(
     if not text:
         return []
 
+    text = str(text)
+
     pages = re.split(
         r"--- Page (\d+) ---",
         text
@@ -158,21 +160,35 @@ def split_text_into_chunks(
 # 4. GENERATE EMBEDDINGS
 # ==================================================
 
-def generate_embeddings(
-    chunks,
-    batch_size=8
-):
+def generate_embeddings(chunks, batch_size=8):
 
     if not chunks:
         return []
 
     session, tokenizer = get_embedding_model()
 
+    # Convert all inputs into plain strings
+    clean_chunks = []
+
+    for chunk in chunks:
+
+        if chunk is None:
+            clean_chunks.append("")
+
+        elif isinstance(chunk, str):
+            clean_chunks.append(chunk)
+
+        else:
+            clean_chunks.append(str(chunk))
+
     all_embeddings = []
 
-    for start in range(0, len(chunks), batch_size):
+    for start in range(0, len(clean_chunks), batch_size):
 
-        batch = chunks[start:start + batch_size]
+        batch = clean_chunks[start:start + batch_size]
+
+        # Ensure tokenizer receives a list of strings
+        batch = [str(text) for text in batch]
 
         encodings = tokenizer.encode_batch(batch)
 
@@ -289,9 +305,41 @@ def store_chunks(
     if not chunks:
         return 0
 
-    embeddings = generate_embeddings(
-        [chunk["content"] for chunk in chunks]
+    # Validate chunk content before embedding
+    clean_chunks = []
+
+    for chunk in chunks:
+
+        content = chunk.get("content")
+
+        if content is None:
+            continue
+
+        content = str(content).strip()
+
+        if not content:
+            continue
+
+        clean_chunks.append({
+            "page_number": int(chunk.get("page_number", 1)),
+            "content": content
+        })
+
+    if not clean_chunks:
+        return 0
+
+    print(
+        f"Generating embeddings for {len(clean_chunks)} chunks..."
     )
+
+    embeddings = generate_embeddings(
+        [chunk["content"] for chunk in clean_chunks]
+    )
+
+    if len(embeddings) != len(clean_chunks):
+        raise ValueError(
+            "Embedding count does not match chunk count"
+        )
 
     db.query(DocumentChunk).filter(
         DocumentChunk.document_id == document_id,
@@ -304,9 +352,9 @@ def store_chunks(
 
     try:
 
-        for start in range(0, len(chunks), 50):
+        for start in range(0, len(clean_chunks), 50):
 
-            batch_chunks = chunks[start:start + 50]
+            batch_chunks = clean_chunks[start:start + 50]
 
             batch_embeddings = embeddings[start:start + 50]
 
@@ -329,9 +377,15 @@ def store_chunks(
 
             db.flush()
 
+            print(
+                f"Stored {total_saved}/{len(clean_chunks)} chunks"
+            )
+
         db.commit()
 
-        print(f"Successfully stored {total_saved} chunks")
+        print(
+            f"Successfully stored {total_saved} chunks"
+        )
 
         return total_saved
 
@@ -355,7 +409,7 @@ def search_similar_chunks(
 ):
 
     query_embedding = generate_embeddings(
-        [question]
+        [str(question)]
     )[0]
 
     chunks = db.query(DocumentChunk).filter(
