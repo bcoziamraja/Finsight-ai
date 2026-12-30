@@ -5,7 +5,7 @@ interface LoginProps {
   onLogin: (token: string) => void
 }
 
-const API = 'https://finsight-ai-sys.onrender.com/api/auth'
+const API = 'https://finsight-hqt5.onrender.com/api/auth'
 
 function Login({ onLogin }: LoginProps) {
   const [isRegister, setIsRegister] = useState(false)

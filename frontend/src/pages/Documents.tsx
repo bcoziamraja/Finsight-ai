@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react'
 import { FileText, RefreshCw, Trash2 } from 'lucide-react'
 
-const API = 'https://finsight-ai-sys.onrender.com'
+const API = 'https://finsight-hqt5.onrender.com'
 
 interface Document {
   id: number

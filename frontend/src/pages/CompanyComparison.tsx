@@ -12,7 +12,7 @@ import {
   CheckCircle2,
 } from 'lucide-react'
 
-const API_URL = 'https://finsight-ai-sys.onrender.com'
+const API_URL = 'https://finsight-hqt5.onrender.com'
 
 type DocumentItem = {
   id: number

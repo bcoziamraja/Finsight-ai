@@ -24,7 +24,8 @@ import {
 import jsPDF from 'jspdf'
 import html2canvas from 'html2canvas-pro'
 
-const API_URL = 'https://finsight-ai-sys.onrender.com'
+const API_URL = 'https://finsight-hqt5.onrender.com' // Copy new backend URL
+
 
 interface Analysis {
   document_id: number

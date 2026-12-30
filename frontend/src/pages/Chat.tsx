@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Send, Bot, User, FileText, Loader2, RefreshCw } from 'lucide-react'
 
-const API_URL = 'https://finsight-ai-sys.onrender.com'
+const API_URL = 'https://finsight-hqt5.onrender.com'
 
 interface Document {
   id: number
